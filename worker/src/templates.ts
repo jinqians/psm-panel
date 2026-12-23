@@ -208,9 +208,9 @@ export function linkProxy(link: string | null): Proxy | null {
   return null
 }
 
-// Stash: Clash's format; no AnyTLS, no XHTTP. It pins a certificate with
+// Stash: Clash's format; no AnyTLS, no Mieru, no XHTTP. It pins a certificate with
 // server-cert-fingerprint (stash.wiki: skip-cert-verify is not needed then).
-const stashOk = (p: Proxy) => p.type !== 'anytls' && p.network !== 'xhttp'
+const stashOk = (p: Proxy) => p.type !== 'anytls' && p.type !== 'mieru' && p.network !== 'xhttp'
 function stashProxy(p: Proxy): Proxy {
   // mihomo's support-x25519mlkem768 is not in Stash's documented format: left out, as before it existed
   const ro = p['reality-opts'] as Record<string, unknown> | undefined

@@ -235,9 +235,10 @@ const pct = (n: PanelNode) => (n.traffic_limit_gb > 0 ? Math.min(100, (n.traffic
   <RelayDialog v-if="relayDialog" :servers="servers" :nodes="nodes" :node="relayDialog.node" :relay="relayDialog.relay"
                @close="relayDialog = null; load()" @created="load" />
   <RelayLink v-if="relayLink" :relay="relayLink" :entry="serverName(relayLink.server_id)" @close="relayLink = null" />
-  <Modal v-if="link" :title="`${link.node.name} 的${link.format === 'surge' ? ' Surge 配置行' : '链接'}`" @close="link = null">
+  <Modal v-if="link" :title="`${link.node.name} 的${link.format === 'surge' ? ' Surge 配置行' : link.format === 'clash' ? ' Clash 配置' : '链接'}`" @close="link = null">
     <div class="dialog-body">
       <SecretText :value="link.content" test="node-link" copied="已复制链接" />
+      <p v-if="link.format === 'clash'" class="help">Mieru 没有分享链接：把这一行放进 Clash / mihomo 配置的 proxies 里，或者用订阅（Clash / mihomo 格式）。</p>
       <p class="help">链接里有节点的密码，只发给要用它的人。订阅页可以按标签把多个节点一起给出去。</p>
     </div>
     <template #foot><button class="btn primary" type="button" @click="link = null">完成</button></template>

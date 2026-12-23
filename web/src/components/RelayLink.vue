@@ -21,7 +21,7 @@ onMounted(async () => {
 </script>
 
 <template>
-  <Modal :title="`${entry}-${relay.name} 的${link?.format === 'surge' ? ' Surge 配置行' : '链接'}`"
+  <Modal :title="`${entry}-${relay.name} 的${link?.format === 'surge' ? ' Surge 配置行' : link?.format === 'clash' ? ' Clash 配置' : '链接'}`"
          subtitle="节点的设置，入口的地址和端口：客户端经这条中转连到节点。" @close="emit('close')">
     <div class="dialog-body">
       <div v-if="error" class="notice warn" data-test="relay-link-error">{{ error }}</div>

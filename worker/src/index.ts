@@ -16,17 +16,17 @@ import {
   bareHost, goodHost, goodPort, parseHostPort, RELAY_PORTS, relayProblems, type RelayEngine, type RelayFields, type RelayMode,
 } from '../../shared/relays'
 import { findSniCandidates, SNI_ENGINES } from './sni'
-import { linkVia, nodeVia, type Via } from './relayed'
+import { clashVia, linkVia, nodeVia, type Via } from './relayed'
 
 // not exported: every export of a Worker's main module is taken for an entrypoint
 // Shown in 系统设置 as 面板版本; bump it whenever the panel gains something, so
 // that it answers "did my deploy take effect?" — the only marker a user has.
-const PANEL_VERSION = '0.10.3'
+const PANEL_VERSION = '0.10.4'
 
 // The psm-agent release this panel expects its servers to run: the 服务器 page
 // offers an upgrade to every joined server reporting anything else. Bump it
 // together with the agent-v… release the panel's install command installs.
-const AGENT_VERSION = '0.12.0'
+const AGENT_VERSION = '0.13.0'
 
 export type Env = {
   DB: D1Database
@@ -201,7 +201,12 @@ async function enqueue(env: Env, serverId: number, nodeId: number | null, task: 
   return Number(r.meta.last_row_id)
 }
 
-const linkFormat = (n: { psm_protocol: string }) => (n.psm_protocol === 'snell' ? 'surge' : 'uri')
+// Snell's is a Surge line; Mieru has no share link, only its mihomo proxy
+const linkFormat = (n: { psm_protocol: string }) => (n.psm_protocol === 'snell' ? 'surge' : n.psm_protocol === 'mieru' ? 'clash' : 'uri')
+/** A Mieru node shows its mihomo proxy where other nodes show their link. */
+const showsClash = (n: { psm_protocol: string }) => n.psm_protocol === 'mieru'
+/** A mihomo proxy as a line of a Clash proxies list, named. */
+const clashLine = (p: Record<string, unknown>, name: string) => `- ${JSON.stringify({ ...p, name })}`
 
 /**
  * The tasks that put a node on its server: the node itself (psm-agent installs
@@ -264,7 +269,7 @@ async function displayNameTaken(env: Env, name: string | undefined, id: number |
 function listNode(n: NodeRow) {
   const { params_enc: _p, link_enc: _l, outbound_enc: _o, clash_enc: _c, ...rest } = n
   return { ...rest, traffic_paused: !!n.traffic_paused, mount_443: !!n.mount_443,
-    labels: JSON.parse(n.labels) as string[], has_link: !!n.link_enc }
+    labels: JSON.parse(n.labels) as string[], has_link: !!n.link_enc || (showsClash(n) && !!n.clash_enc) }
 }
 
 /** A node row for its edit form: params decrypted, secrets masked, no link. */
@@ -609,7 +614,7 @@ app.post('/api/nodes', async (c) => {
   if (!server) return c.json(fail('bad_server', 'choose a server'), 400)
   const v = validateNode(body)
   if (!v.ok) return c.json(fail('invalid', v.errors.join('；'), { errors: v.errors }), 400)
-  const tooOld = psmTooOld(server, v.data)
+  const tooOld = psmTooOld(server, v.data, v.engine, v.psmProtocol)
   if (tooOld) return c.json(fail('psm_too_old', tooOld, { errors: [tooOld] }), 409)
   const taken = await displayNameTaken(c.env, body.display_name, null)
   if (taken) return c.json(fail('exists', taken, { errors: [taken] }), 409)
@@ -690,7 +695,7 @@ app.patch('/api/nodes/:id', async (c) => {
   for (const [k, val] of Object.entries(input.params!)) if (val === MASK) input.params![k] = stored[k]
   const v = validateNode(input)
   if (!v.ok) return c.json(fail('invalid', v.errors.join('；'), { errors: v.errors }), 400)
-  const tooOld = psmTooOld((await getServer(c.env, n.server_id))!, v.data)
+  const tooOld = psmTooOld((await getServer(c.env, n.server_id))!, v.data, v.engine, v.psmProtocol)
   if (tooOld) return c.json(fail('psm_too_old', tooOld, { errors: [tooOld] }), 409)
   const resetDay = body.reset_day ?? n.reset_day
   if (!Number.isInteger(resetDay) || resetDay < 1 || resetDay > 28) return c.json(fail('invalid', '流量重置日：1-28', { errors: ['流量重置日：1-28'] }), 400)
@@ -762,8 +767,13 @@ app.delete('/api/nodes/:id', async (c) => {
 app.get('/api/nodes/:id/link', async (c) => {
   const n = await getNode(c.env, c.req.param('id'))
   if (!n) return c.json(fail('not_found', 'no such node'), 404)
-  if (!n.link_enc) return c.json(fail('no_link', 'the node has no link yet'), 409)
   const server = await getServer(c.env, n.server_id)
+  if (showsClash(n) && n.clash_enc) {
+    const p = JSON.parse(await decrypt(c.env.TOKEN_KEY, n.clash_enc)) as Record<string, unknown>
+    const name = displayName({ server: server?.name ?? '', name: n.name, country: server?.country, display_name: n.display_name, link: null, outbound: null })
+    return c.json({ format: 'clash', content: clashLine(p, name) })
+  }
+  if (!n.link_enc) return c.json(fail('no_link', 'the node has no link yet'), 409)
   const link = await decrypt(c.env.TOKEN_KEY, n.link_enc)
   const name = displayName({ server: server?.name ?? '', name: n.name, country: server?.country, display_name: n.display_name, link, outbound: null })
   return c.json({ format: linkFormat(n), content: renamed(link, name) })
@@ -828,6 +838,8 @@ app.post('/api/nodes/:id/traffic/reset', async (c) => {
 const RELAY_AGENT = '0.11.0'
 // psm check (the IP quality and unlock check) came with psm-agent 0.12.0
 const CHECK_AGENT = '0.12.0'
+// Mieru nodes, and Snell v6 on mihomo, came with psm-agent 0.13.0 and the PSM it updates
+const MIERU_AGENT = '0.13.0'
 
 type RelayTarget = { host: string; port: number; server_id: number | null }
 type RelayInput = {
@@ -884,7 +896,13 @@ const publicRelay = (r: RelayRow) => {
 // older PSM ("2026-10-06 58642cc", psm version) is asked to update first; one
 // that has not joined yet gets the current PSM when it does.
 const PSM_PMTUD = '2026-10-07'
-function psmTooOld(s: ServerRow, data: Record<string, unknown>): string | null {
+function psmTooOld(s: ServerRow, data: Record<string, unknown>, engine?: string, psmProtocol?: string): string | null {
+  // a server that has not joined yet gets the current psm-agent and PSM when it does
+  if (s.agent_token_hash && !versionAtLeast(s.agent_version, MIERU_AGENT)) {
+    const what = psmProtocol === 'mieru' ? 'Mieru 节点'
+      : psmProtocol === 'snell' && engine === 'mihomo' && String(data.version) === '6' ? 'mihomo 运行 Snell v6' : null
+    if (what) return `${s.name} 的 psm-agent 是 ${s.agent_version ?? '旧版'}，${what}要 ${MIERU_AGENT} 以上：先在服务器页的 ⋯ 里点「升级 agent」（会先更新 PSM），再保存`
+  }
   if (data.disable_pmtud !== true) return null
   const d = /^(\d{4}-\d{2}-\d{2})\b/.exec(s.psm_version ?? '')?.[1]
   if (!d || d >= PSM_PMTUD) return null
@@ -995,8 +1013,12 @@ async function planRelay(env: Env, b: RelayInput, old?: RelayRow): Promise<{ pla
 /** Where a relay landing on this node forwards to: what its clients dial. */
 const nodeTarget = (n: NodeRow): RelayTarget => ({ host: n.address, port: n.public_port ?? n.port, server_id: n.server_id })
 
-/** The node speaks UDP alone: Hysteria2, TUIC, WireGuard, Xray's mKCP. */
-async function nodeOverUdp(_env: Env, n: NodeRow): Promise<boolean> {
+/** The node speaks UDP alone: Hysteria2, TUIC, WireGuard, Xray's mKCP, a Mieru node over UDP. */
+async function nodeOverUdp(env: Env, n: NodeRow): Promise<boolean> {
+  if (n.protocol === 'mieru') {
+    const params = JSON.parse(await decrypt(env.TOKEN_KEY, n.params_enc)) as Record<string, unknown>
+    return String(params.transport ?? 'tcp') === 'udp'
+  }
   return ['hysteria2', 'tuic', 'wireguard'].includes(n.protocol) || n.variant === 'vless-mkcp'
 }
 
@@ -1609,9 +1631,16 @@ app.get('/api/relays/:id/link', async (c) => {
   if (!r) return c.json(fail('not_found', 'no such relay'), 404)
   const n = r.node_id === null ? null : await getNode(c.env, r.node_id)
   if (!n) return c.json(fail('no_node', '这条中转没有落到面板节点上'), 409)
-  if (!n.link_enc) return c.json(fail('no_link', '节点还没有链接'), 409)
+  if (!n.link_enc && !(showsClash(n) && n.clash_enc)) return c.json(fail('no_link', '节点还没有链接'), 409)
   const host = r.entry_host || (await getServer(c.env, r.server_id))?.last_ip
   if (!host) return c.json(fail('no_host', '入口服务器还没连过面板：在中转里填上入口地址'), 409)
+  if (showsClash(n) && n.clash_enc) {
+    const p = clashVia(JSON.parse(await decrypt(c.env.TOKEN_KEY, n.clash_enc)) as Record<string, unknown>, { host, port: r.listen_port })
+    const entry = await getServer(c.env, r.server_id)
+    const name = displayName({ server: entry?.name ?? '', name: r.name, country: entry?.country, link: null, outbound: null })
+    return c.json({ format: 'clash', content: clashLine(p, name), host, port: r.listen_port })
+  }
+  if (!n.link_enc) return c.json(fail('no_link', '节点还没有链接'), 409)
   const link = linkVia(await decrypt(c.env.TOKEN_KEY, n.link_enc), { host, port: r.listen_port })
   if (!link) return c.json(fail('no_link', '这种链接改不了地址'), 409)
   // named as the subscription names it (a wg-quick file keeps its own)
@@ -2021,7 +2050,7 @@ async function applyResult(env: Env, server: ServerRow, t: TaskRow, r: AgentResu
       return
     case 'node.export':
       // as for an update: what the node exports now, nothing it no longer has
-      if (t.node_id && r.ok && link) {
+      if (t.node_id && r.ok && (link || clash)) {
         await db.prepare('UPDATE nodes SET link_enc = ?, outbound_enc = ?, clash_enc = ? WHERE id = ?')
           .bind(link, outbound, clash, t.node_id).run()
       }

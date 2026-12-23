@@ -242,8 +242,24 @@ export const PROTOCOLS: Protocol[] = [
       id: 'snell', label: 'Snell', psm: 'snell', engines: ['standalone', ...SB_MH], defaultEngine: 'standalone',
       fields: [
         { key: 'version', label: 'Snell 版本', type: 'select', numeric: true, default: '5', options: [
-          { value: '4', label: 'v4（独立安装、mihomo）' }, { value: '5', label: 'v5' }, { value: '6', label: 'v6（独立安装、sing-box；上游仍是测试版）' }] },
+          { value: '4', label: 'v4（独立安装、mihomo）' }, { value: '5', label: 'v5' }, { value: '6', label: 'v6（独立安装、sing-box、mihomo；上游仍是测试版）' }],
+          help: 'mihomo 运行 v6 要 1.19.34 以上的内核，PSK 12-255 个字符；服务器上的内核太旧时节点会创建失败并说明原因。' },
         { key: 'psk', label: 'PSK', type: 'password', placeholder: '留空自动生成' },
+      ],
+    }],
+  },
+  // Mieru (proxy-stack #15): mihomo's listener, no TLS and no share link; the
+  // agent hands back its mihomo proxy (psm node export --format clash)
+  {
+    id: 'mieru', label: 'Mieru', color: '#2f9e8f',
+    variants: [{
+      id: 'mieru', label: 'Mieru', psm: 'mieru', engines: ['mihomo'], defaultEngine: 'mihomo', noMount443: true,
+      fields: [
+        { key: 'transport', label: '传输方式', type: 'select', default: 'tcp', options: [
+          { value: 'tcp', label: 'TCP（推荐）' }, { value: 'udp', label: 'UDP' }],
+          help: '一个节点一种传输；同一个端口可以各有一个 TCP 和一个 UDP 节点。' },
+        { key: 'username', label: '用户名', type: 'text', placeholder: '留空自动生成', pattern: '^$|^[^\\s]{1,64}$' },
+        { ...password, help: 'Mieru 全程加密、不用 TLS，不需要域名和证书；客户端和服务器的时钟相差要在 4 分钟以内。要 mihomo 1.19.17 以上的内核。没有分享链接：订阅里只有 Clash / mihomo 格式会带上它，客户端用 Clash Verge Rev、Mihomo Party、ClashMetaForAndroid 等 mihomo 系的；Surge、sing-box、Xray 用不了。' },
       ],
     }],
   },
@@ -284,7 +300,7 @@ for (const p of PROTOCOLS) for (const v of p.variants) if (v.engines.some((e) =>
 
 /** Snell versions each engine can run. */
 export const SNELL_VERSIONS: Partial<Record<Engine, string[]>> = {
-  standalone: ['4', '5', '6'], 'sing-box': ['5', '6'], mihomo: ['4', '5'],
+  standalone: ['4', '5', '6'], 'sing-box': ['5', '6'], mihomo: ['4', '5', '6'],
 }
 
 /**
@@ -450,5 +466,9 @@ export function validateNode(n: NodeInput):
   delete data.exit_geosite
   if (psm === 'snell' && !(SNELL_VERSIONS[n.engine] ?? []).includes(String(data.version)))
     errors.push(`Snell v${data.version} 不能用 ${ENGINE_LABELS[n.engine]} 运行`)
+  // mihomo's Snell v6 listener takes a PSK of 12-255 bytes (PSM checks the same)
+  else if (psm === 'snell' && n.engine === 'mihomo' && String(data.version) === '6' && typeof data.psk === 'string' &&
+    (new TextEncoder().encode(data.psk).length < 12 || new TextEncoder().encode(data.psk).length > 255))
+    errors.push('PSK：mihomo 的 Snell v6 要 12-255 个字符')
   return errors.length ? { ok: false, errors } : { ok: true, engine: n.engine, psmProtocol: psm, data }
 }
