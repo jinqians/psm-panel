@@ -52,9 +52,34 @@ export function surgeLine(name: string, p: Proxy): string | null {
     case 'trojan':
       if (p.network && p.network !== 'tcp') return null
       return `${name} = trojan, ${p.server}, ${p.port}, password=${p.password}${tls}`
-    case 'hysteria2':
-      if (p.obfs || p.ports) return null   // Salamander and port hopping: not in Surge's documented parameters
-      return `${name} = hysteria2, ${p.server}, ${p.port}, password=${p.password}${tls}`
+    case 'hysteria2': {
+      // Surge now supports port hopping and both obfuscation modes:
+      // https://manual.nssurge.com/policies/hysteria2.html
+      let extra = ''
+      if (p.obfs) {
+        if (p.obfs !== 'salamander' && p.obfs !== 'gecko') return null
+        const password = p['obfs-password']
+        // Do not emit a broken INI line or silently remove the server's obfuscation.
+        if (typeof password !== 'string' || !password.trim() || /[,\r\n]/.test(password)) return null
+        extra += `, ${p.obfs}-password=${password}`
+      }
+      if (p.ports) {
+        // mihomo separates ports/ranges by commas; Surge uses semicolons.
+        const ranges = str(p.ports).split(',').map((s) => s.trim())
+        for (const range of ranges) {
+          if (!/^\d{1,5}(?:-\d{1,5})?$/.test(range)) return null
+          const [first, last = first] = range.split('-').map(Number)
+          if (first < 1 || last > 65535 || first > last) return null
+        }
+        extra += `, port-hopping=${ranges.join(';')}`
+        if (p['hop-interval'] !== undefined && p['hop-interval'] !== null) {
+          const interval = str(p['hop-interval'])
+          if (!/^\d+$/.test(interval) || !Number.isSafeInteger(Number(interval)) || Number(interval) < 1) return null
+          extra += `, port-hopping-interval=${interval}`
+        }
+      }
+      return `${name} = hysteria2, ${p.server}, ${p.port}, password=${p.password}${tls}${extra}`
+    }
     case 'tuic':
       return `${name} = tuic-v5, ${p.server}, ${p.port}, uuid=${p.uuid}, password=${p.password}, alpn=h3${tls}`
     case 'anytls':
