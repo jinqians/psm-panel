@@ -1,12 +1,55 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue'
-import { api, ApiError, ago, errorText, localTime, type Subscription, type Template, type Templates } from '../api'
+import { api, ApiError, ago, errorText, localTime, type Subscription, type Template, type Templates, type ExternalSource, type Orchestration, type Route } from '../api'
 import { confirmAction, toast } from '../ui'
 import SecretText from '../components/SecretText.vue'
 import Modal from '../components/Modal.vue'
 import Icon from '../components/Icon.vue'
 
 const subs = ref<Subscription[]>([])
+const sources = ref<ExternalSource[]>([])
+const sourceForm = reactive({id:0, name:'', url:'', busy:false})
+const orchestrationForm = reactive({open:false, id:0, aiSource:0, regularSource:0, aiRoute:'entry' as Route, regularRoute:'regular' as Route, aiFilter:'', regularFilter:'', aiDomains:'', directDomains:'', busy:false})
+const routes: {id:Route;label:string}[] = [
+  {id:'entry',label:'AI 入口直出'}, {id:'regular',label:'普通入口直出'},
+  {id:'viaEntry',label:'AI 入口 → 自有 VPS'}, {id:'viaRegular',label:'普通入口 → 自有 VPS'},
+  {id:'directVps',label:'直连自有 VPS'}
+]
+function editSource(s: ExternalSource) {
+  Object.assign(sourceForm,{id:s.id,name:s.name,url:''})
+}
+function clearSource(){Object.assign(sourceForm,{id:0,name:'',url:''})}
+async function saveSource() {
+  sourceForm.busy=true
+  try {
+    const {id,name,url}=sourceForm
+    await api(id ? `/api/external-sources/${id}` : '/api/external-sources',{
+      method:id?'PATCH':'POST',body:JSON.stringify({name,...(url?{url}:{})})
+    })
+    clearSource(); await load();toast('订阅源已保存')
+  }catch(e){toast(errorText(e),'err')}finally{sourceForm.busy=false}
+}
+async function refreshSource(s:ExternalSource){
+  try {const r=await api<{count:number}>(`/api/external-sources/${s.id}/refresh`,{method:'POST'});toast(`拉取成功：${r.count} 个节点`);await load()}
+  catch(e){toast(errorText(e),'err')}
+}
+async function deleteSource(s:ExternalSource){
+  if(!await confirmAction({title:`删除订阅源 ${s.name}？`,body:'已被编排订阅引用的源不能删除。',ok:'删除',danger:true}))return
+  try{await api(`/api/external-sources/${s.id}`,{method:'DELETE'});await load()}catch(e){toast(errorText(e),'err')}
+}
+function editOrchestration(s:Subscription){
+  Object.assign(orchestrationForm,{open:true,id:s.id,aiSource:sources.value[0]?.id??0,regularSource:sources.value[1]?.id??0,aiRoute:'entry',regularRoute:'regular',aiFilter:'',regularFilter:'',...s.orchestration,aiDomains:s.orchestration?.aiDomains?.join('\n')??'',directDomains:s.orchestration?.directDomains?.join('\n')??''})
+}
+async function saveOrchestration(disable=false){
+  orchestrationForm.busy=true
+  try{
+    const {id,aiSource,regularSource,aiRoute,regularRoute,aiFilter,regularFilter,aiDomains,directDomains}=orchestrationForm
+    const orchestration:Orchestration|null=disable?null:{aiSource,regularSource,aiRoute,regularRoute,aiFilter,regularFilter,aiDomains:aiDomains.split(/\s+/).filter(Boolean),directDomains:directDomains.split(/\s+/).filter(Boolean)}
+    await api(`/api/subscriptions/${id}`,{method:'PATCH',body:JSON.stringify({orchestration})})
+    orchestrationForm.open=false;await load();toast(disable?'已恢复普通订阅':'编排配置已保存')
+  }catch(e){toast(errorText(e),'err')}finally{orchestrationForm.busy=false}
+}
+
 const tpl = ref<Templates | null>(null)
 const name = ref('')
 const labels = ref<string[]>([])
@@ -41,7 +84,7 @@ const customOf = (format: string) => (tpl.value?.custom ?? []).filter((t) => t.f
 
 async function load() {
   try {
-    ;[subs.value, tpl.value] = await Promise.all([api<Subscription[]>('/api/subscriptions'), api<Templates>('/api/templates')])
+    ;[subs.value, tpl.value, sources.value] = await Promise.all([api<Subscription[]>('/api/subscriptions'), api<Templates>('/api/templates'), api<ExternalSource[]>('/api/external-sources')])
   } catch (e) {
     toast(errorText(e), 'err')
   } finally {
@@ -142,6 +185,27 @@ async function removeTemplate(t: Template) {
   <div class="page-head">
     <div><h1>订阅</h1><p>一个订阅地址给出选中的节点，按客户端自动选格式。地址本身就是密钥：只发给要用的人，泄露了就重置。</p></div>
   </div>
+  <section class="card card-pad section">
+    <h2>外部订阅源</h2>
+    <p class="muted small">输入外部 HTTPS 订阅地址；只有后台能修改，URL 加密保存。测试拉取可查看节点数量。编排订阅不转发实际网络流量。</p>
+    <form class="row2" @submit.prevent="saveSource">
+      <div class="field"><label>名称</label><input class="input" v-model="sourceForm.name" placeholder="例如 ENET" required></div>
+      <div class="field"><label>订阅 URL</label><input class="input" type="password" autocomplete="off" v-model="sourceForm.url" :required="!sourceForm.id" :placeholder="sourceForm.id?'留空则保留原地址':'https://…'"></div>
+      <div class="hstack">
+        <button class="btn primary" :disabled="sourceForm.busy">{{sourceForm.id?'保存修改':'添加订阅源'}}</button>
+        <button v-if="sourceForm.id" class="btn ghost" type="button" @click="clearSource">取消</button>
+      </div>
+    </form>
+    <div class="table-wrap" v-if="sources.length">
+      <table><thead><tr><th>名称</th><th>缓存时间</th><th>操作</th></tr></thead><tbody>
+        <tr v-for="source in sources" :key="source.id"><td>{{source.name}}</td><td>{{source.cached_at?new Date(source.cached_at).toLocaleString():'未拉取'}}</td><td class="hstack">
+          <button class="btn small ghost" @click="editSource(source)">编辑</button>
+          <button class="btn small ghost" @click="refreshSource(source)">测试 / 刷新</button>
+          <button class="btn small ghost danger" @click="deleteSource(source)">删除</button>
+        </td></tr>
+      </tbody></table>
+    </div>
+  </section>
   <form class="card card-pad section" @submit.prevent="create">
     <div class="row2">
       <div class="field">
@@ -163,20 +227,21 @@ async function removeTemplate(t: Template) {
   <div v-for="s in subs" :key="s.id" class="card sub-card" :data-test="`sub-${s.name}`">
     <div class="sub-head">
       <div class="hstack">
-        <strong>{{ s.name }}</strong>
+        <strong>{{ s.name }}</strong><span v-if="s.orchestration" class="label-chip">编排</span>
         <span v-for="l in s.labels" :key="l" class="label-chip">{{ l }}</span>
         <span v-if="!s.labels.length" class="muted small">全部节点</span>
       </div>
       <div class="hstack">
         <span class="muted small" :title="localTime(s.last_used)">{{ s.last_used ? `客户端 ${ago(s.last_used)}更新过` : '还没有客户端用过' }}</span>
+        <button class="btn small ghost" @click="editOrchestration(s)">订阅编排</button>
         <button class="btn small ghost" @click="reset(s)"><Icon name="refresh" />重置地址</button>
         <button class="btn small ghost danger" @click="remove(s)"><Icon name="trash" />删除</button>
       </div>
     </div>
-    <div v-for="f in formats.filter((x) => !x.id || open.has(s.id))" :key="f.id" class="sub-row">
+    <div v-for="f in formats.filter((x) => s.orchestration ? (x.id === 'clash' || x.id === 'surge') : (!x.id || open.has(s.id)))" :key="f.id" class="sub-row">
       <div class="sub-format">
         <div><b>{{ f.label }}</b></div><div class="muted small">{{ f.help }}</div>
-        <select v-if="f.id" class="select small" style="margin-top: 4px; max-width: 220px; padding: 4px 8px" :value="s.templates[f.id] ?? ''"
+        <select v-if="f.id && !s.orchestration" class="select small" style="margin-top: 4px; max-width: 220px; padding: 4px 8px" :value="s.templates[f.id] ?? ''"
           :data-test="`sub-tpl-${s.name}-${f.id}`" @change="chooseTemplate(s, f.id, ($event.target as HTMLSelectElement).value)">
           <option value="">内置模板（基础分流）</option>
           <option v-for="t in customOf(f.id)" :key="t.id" :value="t.id">{{ t.name }}</option>
@@ -184,11 +249,35 @@ async function removeTemplate(t: Template) {
       </div>
       <SecretText :value="urlFor(s, f.id)" :secret="tokenOf(s)" :test="`sub-url-${f.id || 'auto'}`" copied="已复制订阅地址" />
     </div>
-    <button class="btn small ghost sub-more" type="button" :aria-expanded="open.has(s.id)" :data-test="`sub-more-${s.name}`" @click="toggleFormats(s.id)">
+    <button v-if="!s.orchestration" class="btn small ghost sub-more" type="button" :aria-expanded="open.has(s.id)" :data-test="`sub-more-${s.name}`" @click="toggleFormats(s.id)">
       <span class="caret">{{ open.has(s.id) ? '▾' : '▸' }}</span>{{ open.has(s.id) ? '收起其他客户端格式' : `其他客户端格式：${otherFormats}` }}
       <span v-if="customCount(s)" class="muted small">（{{ customCount(s) }} 种用了自己的模板）</span>
     </button>
   </div>
+  <Modal v-if="orchestrationForm.open" title="订阅编排" @close="orchestrationForm.open=false">
+    <div class="field"><label>AI 优质入口（例如 ENET）</label><select class="select" v-model.number="orchestrationForm.aiSource">
+      <option :value="0">请选择</option><option v-for="s in sources" :key="s.id" :value="s.id">{{s.name}}</option>
+    </select></div>
+    <div class="field"><label>普通流量入口（例如一元机场）</label><select class="select" v-model.number="orchestrationForm.regularSource">
+      <option :value="0">请选择</option><option v-for="s in sources" :key="s.id" :value="s.id">{{s.name}}</option>
+    </select></div>
+    <p class="muted small">落地节点使用本订阅标签筛选的 PSM 自建节点（不会使用服务端中转）。自动为兼容 TCP 节点生成两种入口链路，保留直连 VPS。AI 无 DIRECT 兜底。</p>
+    <div class="row2">
+      <div class="field"><label>AI 首选路径</label><select class="select" v-model="orchestrationForm.aiRoute"><option v-for="r in routes.filter(x=>['entry','viaEntry','directVps'].includes(x.id))" :value="r.id" :key="r.id">{{r.label}}</option></select></div>
+      <div class="field"><label>普通流量首选路径</label><select class="select" v-model="orchestrationForm.regularRoute"><option v-for="r in routes" :value="r.id" :key="r.id">{{r.label}}</option></select></div>
+    </div>
+    <div class="row2">
+      <div class="field"><label>AI 节点名称筛选（留空为全部）</label><input class="input" v-model="orchestrationForm.aiFilter" placeholder="IEPL|专线"></div>
+      <div class="field"><label>普通节点名称筛选</label><input class="input" v-model="orchestrationForm.regularFilter" placeholder="香港|日本"></div>
+    </div>
+    <div class="row2">
+      <div class="field"><label>额外 AI 域名（每行一个后缀）</label><textarea class="input" v-model="orchestrationForm.aiDomains" rows="3" placeholder="example.com"></textarea></div>
+      <div class="field"><label>额外直连域名（每行一个后缀）</label><textarea class="input" v-model="orchestrationForm.directDomains" rows="3" placeholder="example.cn"></textarea></div>
+    </div>
+    <div class="notice" v-if="sources.length<2">请先添加两个外部订阅源。</div>
+    <div class="hstack"><button class="btn primary" :disabled="orchestrationForm.busy || !orchestrationForm.aiSource || !orchestrationForm.regularSource || orchestrationForm.aiSource===orchestrationForm.regularSource" @click="saveOrchestration()">保存编排</button>
+      <button class="btn ghost" :disabled="orchestrationForm.busy" @click="saveOrchestration(true)">关闭编排</button></div>
+  </Modal>
   <div v-if="loaded && !subs.length" class="card empty">还没有订阅。</div>
 
   <div class="page-head" style="margin-top: 28px">

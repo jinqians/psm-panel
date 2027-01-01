@@ -6,7 +6,10 @@
   "description": "PSM Panel: manage the nodes of many PSM servers from one web page",
   "cloudflare": {
     "label": "PSM Panel",
-    "products": ["Workers", "D1"],
+    "products": [
+      "Workers",
+      "D1"
+    ],
     "bindings": {
       "ADMIN_PASSWORD": {
         "description": "后台登录密码，至少 8 位。The admin password for the panel, 8+ characters."
@@ -17,11 +20,13 @@
     "build": "vite build --config web/vite.config.ts",
     "dev": "npm run build && wrangler dev",
     "deploy": "npm run build && wrangler deploy",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test": "node --test test/orchestration-api.test.mjs && node test/run-orchestration-tests.mjs"
   },
   "dependencies": {
     "hono": "4.13.7",
-    "vue": "3.5.42"
+    "vue": "3.5.42",
+    "yaml": "^2.9.1"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "5.20260914.1",

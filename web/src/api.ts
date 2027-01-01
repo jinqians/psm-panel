@@ -95,7 +95,11 @@ export type Subscription = {
   id: number; name: string; labels: string[]; url: string; last_used: string | null; created_at: string
   /** format → one of the user's templates (absent: the built-in one) */
   templates: Record<string, number>
+  orchestration: Orchestration | null
 }
+export type Route = 'entry' | 'regular' | 'viaEntry' | 'viaRegular' | 'directVps'
+export type Orchestration = { aiSource:number; regularSource:number; aiRoute:Route; regularRoute:Route; aiFilter?:string; regularFilter?:string; aiDomains?:string[]; directDomains?:string[] }
+export type ExternalSource = { id:number; name:string; cached_at:number|null; created_at:string }
 
 export type Template = { id: number; name: string; format: string; body: string; created_at: string; updated_at: string | null }
 export type Templates = {

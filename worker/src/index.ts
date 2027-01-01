@@ -10,6 +10,7 @@ import {
   sessionCookie, syncAdminPassword, tooManyFailures, validSession,
 } from './auth'
 import { buildSubscription, displayName, pickFormat, renamed, type SubNode } from './subscription'
+import { buildOrchestration, fetchSource, sourceURL, validOrchestration, type Orchestration, type SourceProxy } from './orchestration'
 import { BUILTIN_TEMPLATES, FORMAT_LABELS, TEMPLATE_FORMATS, type TemplateFormat } from './templates'
 import { activeFields, currentVariant, findVariant, trafficTag, validateNode, type NodeInput } from '../../shared/protocols'
 import {
@@ -21,7 +22,7 @@ import { clashVia, linkVia, nodeVia, type Via } from './relayed'
 // not exported: every export of a Worker's main module is taken for an entrypoint
 // Shown in 系统设置 as 面板版本; bump it whenever the panel gains something, so
 // that it answers "did my deploy take effect?" — the only marker a user has.
-const PANEL_VERSION = '0.10.4'
+const PANEL_VERSION = '0.10.5'
 
 // The psm-agent release this panel expects its servers to run: the 服务器 page
 // offers an upgrade to every joined server reporting anything else. Bump it
@@ -1460,13 +1461,14 @@ async function detachServerRelays(env: Env, serverId: number) {
 }
 
 // ── subscriptions ────────────────────────────────────────────────────────────
-type SubRow = { id: number; name: string; labels: string; token_hash: string; token_enc: string; last_used: string | null; created_at: string; templates: string }
+type SubRow = { id: number; name: string; labels: string; token_hash: string; token_enc: string; last_used: string | null; created_at: string; templates: string; orchestration: string | null }
 
 async function publicSub(c: C, s: SubRow) {
   const token = await decrypt(c.env.TOKEN_KEY, s.token_enc)
   const url = `${await panelUrl(c)}/sub/${token}`
   return { id: s.id, name: s.name, labels: JSON.parse(s.labels), last_used: s.last_used, created_at: s.created_at, url,
-    templates: JSON.parse(s.templates || '{}') as Record<string, number> }
+    templates: JSON.parse(s.templates || '{}') as Record<string, number>,
+    orchestration: s.orchestration ? JSON.parse(s.orchestration) as Orchestration : null }
 }
 
 /** A subscription's template choices, checked: format → one of the user's templates of that format. */
@@ -1485,6 +1487,75 @@ async function cleanTemplateChoices(env: Env, raw: unknown): Promise<Record<stri
   return out
 }
 
+// External sources are admin-only and encrypted at rest with the panel key.
+// Never return source URLs in API lists or include them in logs/downloads.
+type ExternalSource = { id: number; name: string; url_enc: string; cache_enc: string | null; cached_at: number | null; created_at: string }
+const sourceById = (env: Env, id: unknown) => {
+  const n = idOf(id)
+  return n === null ? Promise.resolve(null) : env.DB.prepare('SELECT * FROM external_sources WHERE id = ?').bind(n).first<ExternalSource>()
+}
+const publicSource = (s: ExternalSource) => ({id:s.id, name:s.name, cached_at:s.cached_at, created_at:s.created_at})
+async function blockedSourceHosts(c: C): Promise<string[]> {
+  return [new URL(c.req.url).hostname, new URL(await panelUrl(c)).hostname]
+}
+async function sourceNodes(c: C, id: number, force = false): Promise<SourceProxy[]> {
+  const src = await sourceById(c.env,id)
+  if (!src) throw Error('source missing')
+  if (!force && src.cache_enc && src.cached_at && Date.now() - src.cached_at < 10 * 60_000) {
+    return JSON.parse(await decrypt(c.env.TOKEN_KEY,src.cache_enc)) as SourceProxy[]
+  }
+  const nodes = await fetchSource(await decrypt(c.env.TOKEN_KEY,src.url_enc),await blockedSourceHosts(c))
+  await c.env.DB.prepare('UPDATE external_sources SET cache_enc = ?, cached_at = ? WHERE id = ? AND url_enc = ?')
+    .bind(await encrypt(c.env.TOKEN_KEY, JSON.stringify(nodes)), Date.now(), id, src.url_enc).run()
+  return nodes
+}
+app.get('/api/external-sources', async c => {
+  const {results} = await c.env.DB.prepare('SELECT * FROM external_sources ORDER BY id').all<ExternalSource>()
+  return c.json(results.map(publicSource))
+})
+app.post('/api/external-sources', async c => {
+  const body = await c.req.json<{name?:string; url?:string}>().catch(()=>null)
+  const name = typeof body?.name === 'string' ? body.name.trim().slice(0,48) : ''
+  if (!name) return c.json(fail('invalid','订阅源名称必填'),400)
+  let url: string
+  try { url = sourceURL(body?.url,await blockedSourceHosts(c)) }
+  catch { return c.json(fail('invalid','请输入有效的外部 HTTPS 订阅地址'),400) }
+  if (await c.env.DB.prepare('SELECT id FROM external_sources WHERE name = ?').bind(name).first()) return c.json(fail('invalid','订阅源名称已存在'),400)
+  const r=await c.env.DB.prepare('INSERT INTO external_sources(name,url_enc) VALUES (?,?)').bind(name,await encrypt(c.env.TOKEN_KEY,url)).run()
+  await audit(c.env,'source.add',name)
+  return c.json(publicSource((await sourceById(c.env,r.meta.last_row_id))!),201)
+})
+app.patch('/api/external-sources/:id',async c=>{
+  const src=await sourceById(c.env,c.req.param('id'))
+  if (!src) return c.json(fail('not_found','订阅源不存在'),404)
+  const body=await c.req.json<{name?:string; url?:string}>().catch(()=>null)
+  if (!body) return c.json(fail('invalid','无效请求'),400)
+  const name=typeof body.name==='string' ? body.name.trim().slice(0,48) : src.name
+  if (!name) return c.json(fail('invalid','名称必填'),400)
+  if (await c.env.DB.prepare('SELECT id FROM external_sources WHERE name = ? AND id != ?').bind(name,src.id).first()) return c.json(fail('invalid','订阅源名称已存在'),400)
+  if(body.url!==undefined) {
+    let url:string
+    try { url=sourceURL(body.url,await blockedSourceHosts(c)) } catch {return c.json(fail('invalid','请输入有效的外部 HTTPS 订阅地址'),400)}
+    await c.env.DB.prepare('UPDATE external_sources SET name=?, url_enc=?, cache_enc=NULL, cached_at=NULL WHERE id=?').bind(name,await encrypt(c.env.TOKEN_KEY,url),src.id).run()
+  } else await c.env.DB.prepare('UPDATE external_sources SET name=? WHERE id=?').bind(name,src.id).run()
+  await audit(c.env,'source.update',name)
+  return c.json(publicSource((await sourceById(c.env,src.id))!))
+})
+app.post('/api/external-sources/:id/refresh',async c=>{
+  const src=await sourceById(c.env,c.req.param('id'))
+  if(!src) return c.json(fail('not_found','订阅源不存在'),404)
+  try {const nodes=await sourceNodes(c,src.id,true);return c.json({count:nodes.length})}
+  catch {return c.json(fail('source_failed','拉取失败或无可识别的节点；请验证 URL 和上游格式'),502)}
+})
+app.delete('/api/external-sources/:id',async c=>{
+  const src=await sourceById(c.env,c.req.param('id'))
+  if(!src) return c.json(fail('not_found','订阅源不存在'),404)
+  const {results}=await c.env.DB.prepare('SELECT orchestration FROM subscriptions WHERE orchestration IS NOT NULL').all<{orchestration:string}>()
+  if(results.some(r=>{const o=JSON.parse(r.orchestration) as Orchestration;return o.aiSource===src.id||o.regularSource===src.id})) return c.json(fail('in_use','先解除编排订阅对该源的引用'),409)
+  await c.env.DB.prepare('DELETE FROM external_sources WHERE id=?').bind(src.id).run()
+  await audit(c.env,'source.delete',src.name)
+  return c.body(null,204)
+})
 app.get('/api/subscriptions', async (c) => {
   const { results } = await c.env.DB.prepare('SELECT * FROM subscriptions ORDER BY id').all<SubRow>()
   return c.json(await Promise.all(results.map((s) => publicSub(c, s))))
@@ -1518,7 +1589,7 @@ app.post('/api/subscriptions', async (c) => {
 app.patch('/api/subscriptions/:id', async (c) => {
   const s = await getSub(c.env, c.req.param('id'))
   if (!s) return c.json(fail('not_found', 'no such subscription'), 404)
-  const body = await c.req.json<{ name?: string; labels?: unknown; templates?: unknown }>().catch(() => null)
+  const body = await c.req.json<{ name?: string; labels?: unknown; templates?: unknown; orchestration?: unknown }>().catch(() => null)
   const name = (typeof body?.name === 'string' ? body.name.trim().slice(0, 48) : '') || s.name
   const labels = body?.labels !== undefined ? JSON.stringify(cleanLabels(body.labels)) : s.labels
   let templates = s.templates || '{}'
@@ -1527,9 +1598,19 @@ app.patch('/api/subscriptions/:id', async (c) => {
     if (typeof t === 'string') return c.json(fail('invalid', t, { errors: [t] }), 400)
     templates = JSON.stringify(t)
   }
-  await c.env.DB.prepare('UPDATE subscriptions SET name = ?, labels = ?, templates = ? WHERE id = ?').bind(name, labels, templates, s.id).run()
+  let orchestration = s.orchestration
+  if (body?.orchestration !== undefined) {
+    if (body.orchestration === null) orchestration = null
+    else {
+      if (!validOrchestration(body.orchestration)) return c.json(fail('invalid','请选择两个不同订阅源及有效路径'),400)
+      const o = body.orchestration
+      if (!await sourceById(c.env,o.aiSource) || !await sourceById(c.env,o.regularSource)) return c.json(fail('invalid','订阅源不存在'),400)
+      orchestration = JSON.stringify(o)
+    }
+  }
+  await c.env.DB.prepare('UPDATE subscriptions SET name = ?, labels = ?, templates = ?, orchestration = ? WHERE id = ?').bind(name, labels, templates, orchestration, s.id).run()
   await audit(c.env, 'subscription.update', name)
-  return c.json(await publicSub(c, { ...s, name, labels, templates }))
+  return c.json(await publicSub(c, { ...s, name, labels, templates, orchestration }))
 })
 
 // A new URL; the old one stops working.
@@ -1595,7 +1676,17 @@ app.get('/sub/:token', async (c) => {
   const tpl = Number.isInteger(chosen_tpl)
     ? await c.env.DB.prepare('SELECT body FROM templates WHERE id = ? AND format = ?').bind(chosen_tpl, format).first<{ body: string }>()
     : null
-  const out = buildSubscription(format, nodes, `${await panelUrl(c)}/sub/${token}`, { name: s.name, template: tpl?.body })
+  const selfUrl = `${await panelUrl(c)}/sub/${token}`
+  let out: {body:string;type:string;ext:string}
+  if (s.orchestration) {
+    if (format !== 'clash' && format !== 'surge') return c.text('编排订阅仅支持 Surge 和 Mihomo；请指定 format=surge 或 clash',400,{'Cache-Control':'no-store'})
+    try {
+      const o = JSON.parse(s.orchestration) as Orchestration
+      if (!validOrchestration(o)) throw Error('invalid orchestration')
+      const [entry,regular] = await Promise.all([sourceNodes(c,o.aiSource),sourceNodes(c,o.regularSource)])
+      out = {body:buildOrchestration(format,o,own,entry,regular,selfUrl,s.name), type:format==='clash'?'text/yaml; charset=utf-8':'text/plain; charset=utf-8',ext:format==='clash'?'yaml':'conf'}
+    } catch {return c.text('编排订阅生成失败：请在后台检查订阅源和客户端兼容节点',502,{'Cache-Control':'no-store'})}
+  } else out = buildSubscription(format, nodes, selfUrl, { name: s.name, template: tpl?.body })
   await c.env.DB.prepare(`UPDATE subscriptions SET last_used = datetime('now') WHERE id = ?`).bind(s.id).run()
   const used = chosen.reduce((a, n) => a + (n.traffic_used || 0), 0)
   const total = chosen.every((n) => n.traffic_limit_gb > 0) ? Math.round(chosen.reduce((a, n) => a + n.traffic_limit_gb * GB, 0)) : 0
@@ -1603,7 +1694,7 @@ app.get('/sub/:token', async (c) => {
     'Content-Type': out.type,
     'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(s.name)}.${out.ext}`,
     'Profile-Update-Interval': '12',
-    'Subscription-Userinfo': `upload=0; download=${used}; total=${total}`,
+    ...(s.orchestration ? {} : {'Subscription-Userinfo': `upload=0; download=${used}; total=${total}`}),
     'Cache-Control': 'no-store',
   })
 })
